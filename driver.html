@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dispatch — Driver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<body>
+
+<div class="app-shell">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-mark">D</div>
+      <div>
+        <div class="brand-name">Dispatch</div>
+        <div class="brand-tag">Driver console</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="online-pill">${''}</span>
+      <button class="btn btn-sm" id="online-toggle">Go online</button>
+      <button class="icon-btn" onclick="signOut()">Sign out</button>
+    </div>
+  </div>
+
+  <div class="main">
+    <div class="map-pane"><div id="map"></div></div>
+    <div class="side-pane">
+      <div class="tabs-row">
+        <div class="tab-btn active" id="tab-jobs">Requests</div>
+        <div class="tab-btn" id="tab-history">History</div>
+      </div>
+      <div class="pane-scroll" id="view-jobs"></div>
+      <div class="pane-scroll" id="view-history" style="display:none;"></div>
+    </div>
+  </div>
+</div>
+
+<script src="assets/app.js"></script>
+<script>
+let map, selfMarker, pickupMarker, dropoffMarker, routeLine;
+let selfLoc = null;
+let isOnline = false;
+let watchId = null;
+let openRides = [];
+let activeRide = null;
+let user, profile;
+let ridesChannel, activeRideChannel, eventsChannel;
+
+const cyanIcon = L.divIcon({className:'', html:'<div style="width:16px;height:16px;border-radius:50%;background:#4FD8C4;border:3px solid #0F1218;box-shadow:0 0 0 2px #4FD8C4"></div>', iconSize:[16,16]});
+const amberIcon = L.divIcon({className:'', html:'<div style="width:16px;height:16px;border-radius:50%;background:#FFB020;border:3px solid #0F1218;box-shadow:0 0 0 2px #FFB020"></div>', iconSize:[16,16]});
+const carIcon = L.divIcon({className:'', html:'<div style="width:24px;height:24px;border-radius:6px;background:#171B24;border:2px solid #FFB020;display:flex;align-items:center;justify-content:center;font-size:13px;">🚕</div>', iconSize:[24,24]});
+
+init();
+
+async function init(){
+  ({ user, profile } = await requireAuth('driver'));
+  isOnline = profile.is_online;
+  document.getElementById('tab-jobs').onclick = () => switchTab('jobs');
+  document.getElementById('tab-history').onclick = () => switchTab('history');
+  document.getElementById('online-toggle').onclick = toggleOnline;
+  renderOnlinePill();
+
+  map = L.map('map').setView([1.3521, 103.8198], 13);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:19
+  }).addTo(map);
+
+  await checkForActiveRide();
+  if(!activeRide) renderJobsEmpty();
+  if(isOnline) startTracking();
+  await loadHistory();
+}
+
+function switchTab(t){
+  document.getElementById('tab-jobs').classList.toggle('active', t==='jobs');
+  document.getElementById('tab-history').classList.toggle('active', t==='history');
+  document.getElementById('view-jobs').style.display = t==='jobs' ? 'block' : 'none';
+  document.getElementById('view-history').style.display = t==='history' ? 'block' : 'none';
+  if(t==='history') loadHistory();
+}
+
+function renderOnlinePill(){
+  document.getElementById('online-pill').innerHTML = pillHtml(isOnline ? 'online' : 'offline');
+  document.getElementById('online-toggle').textContent = isOnline ? 'Go offline' : 'Go online';
+}
+
+async function toggleOnline(){
+  isOnline = !isOnline;
+  await supa.from('profiles').update({ is_online: isOnline }).eq('id', user.id);
+  renderOnlinePill();
+  if(isOnline) startTracking();
+  else stopTracking();
+}
+
+function startTracking(){
+  if(!navigator.geolocation){ alert('Geolocation is not available in this browser.'); return; }
+  watchId = navigator.geolocation.watchPosition(async pos => {
+    selfLoc = { lat: pos.coords.latitude, lng: pos.coords.longitude, heading: pos.coords.heading };
+    if(!selfMarker){
+      selfMarker = L.marker([selfLoc.lat, selfLoc.lng], { icon: carIcon }).addTo(map);
+      map.setView([selfLoc.lat, selfLoc.lng], 14);
+    } else selfMarker.setLatLng([selfLoc.lat, selfLoc.lng]);
+
+    await supa.from('driver_locations').upsert({
+      driver_id: user.id, lat: selfLoc.lat, lng: selfLoc.lng, heading: selfLoc.heading, updated_at: new Date().toISOString()
+    });
+    if(!activeRide) refreshOpenRideDistances();
+    if(activeRide) drawRouteFromSelf();
+    if(!ridesChannel && !activeRide) subscribeToOpenRides();
+  }, err => console.warn('geo error', err), { enableHighAccuracy:true, maximumAge:4000, timeout:8000 });
+}
+
+function stopTracking(){
+  if(watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  if(ridesChannel){ supa.removeChannel(ridesChannel); ridesChannel = null; }
+}
+
+function subscribeToOpenRides(){
+  ridesChannel = supa.channel('open-rides')
+    .on('postgres_changes', { event:'*', schema:'public', table:'rides', filter:'status=eq.requested' },
+      () => fetchOpenRides()).subscribe();
+  fetchOpenRides();
+}
+
+async function fetchOpenRides(){
+  const { data } = await supa.from('rides').select('*').eq('status','requested').order('requested_at');
+  openRides = data || [];
+  renderJobsList();
+}
+
+function refreshOpenRideDistances(){ if(openRides.length) renderJobsList(); }
+
+function renderJobsEmpty(){
+  document.getElementById('view-jobs').innerHTML = `<div class="empty-state"><div class="glyph">🛰️</div>Go online to see ride requests near you.</div>`;
+}
+
+function renderJobsList(){
+  if(!isOnline){ renderJobsEmpty(); return; }
+  if(!openRides.length){
+    document.getElementById('view-jobs').innerHTML = `<div class="empty-state"><div class="glyph">⏳</div>No requests right now. Sit tight.</div>`;
+    return;
+  }
+  const withDist = openRides.map(r => ({
+    ...r, dist: selfLoc ? haversineKm(selfLoc.lat, selfLoc.lng, r.pickup_lat, r.pickup_lng) : null
+  })).sort((a,b) => (a.dist ?? 999) - (b.dist ?? 999));
+
+  document.getElementById('view-jobs').innerHTML = `
+    <div class="pane-header"><h3>Nearby requests</h3></div>
+    <div style="padding:16px;">
+      ${withDist.map(r => `
+        <div class="card">
+          <div style="display:flex; justify-content:space-between;">
+            <span class="mono" style="color:var(--amber); font-weight:700;">${fmtMoney(r.fare_estimate)}</span>
+            ${r.dist !== null ? `<span class="mono card-sub">${r.dist.toFixed(1)} km away</span>` : ''}
+          </div>
+          <div class="card-sub" style="margin-top:6px;">${r.pickup_address?.split(',')[0] || ''} → ${r.dropoff_address?.split(',')[0] || ''}</div>
+          <button class="btn btn-primary btn-block btn-sm" style="margin-top:10px;" onclick="acceptRide('${r.id}')">Accept</button>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+async function acceptRide(rideId){
+  const { data, error } = await supa.from('rides')
+    .update({ driver_id: user.id, status:'accepted', accepted_at: new Date().toISOString() })
+    .eq('id', rideId).eq('status','requested').select();
+  if(error){ alert(error.message); return; }
+  if(!data || !data.length){ alert('That ride was just taken by another driver.'); fetchOpenRides(); return; }
+  activeRide = data[0];
+  if(ridesChannel){ supa.removeChannel(ridesChannel); ridesChannel = null; }
+  await drawPickupDropoff();
+  subscribeToActiveRide();
+  refreshDriverLog();
+}
+
+async function checkForActiveRide(){
+  const { data } = await supa.from('rides').select('*').eq('driver_id', user.id)
+    .in('status', ['accepted','arrived','in_progress']).order('requested_at', { ascending:false }).limit(1);
+  if(data && data.length){
+    activeRide = data[0];
+    await drawPickupDropoff();
+    subscribeToActiveRide();
+    refreshDriverLog();
+  }
+}
+
+async function drawPickupDropoff(){
+  if(pickupMarker) map.removeLayer(pickupMarker);
+  if(dropoffMarker) map.removeLayer(dropoffMarker);
+  pickupMarker = L.marker([activeRide.pickup_lat, activeRide.pickup_lng], { icon: amberIcon }).addTo(map).bindPopup('Pickup');
+  dropoffMarker = L.marker([activeRide.dropoff_lat, activeRide.dropoff_lng], { icon: cyanIcon }).addTo(map).bindPopup('Drop-off');
+  map.fitBounds([[activeRide.pickup_lat,activeRide.pickup_lng],[activeRide.dropoff_lat,activeRide.dropoff_lng]], { padding:[60,60] });
+}
+
+function drawRouteFromSelf(){
+  if(!activeRide || !selfLoc) return;
+  const target = activeRide.status === 'accepted'
+    ? [activeRide.pickup_lat, activeRide.pickup_lng]
+    : [activeRide.dropoff_lat, activeRide.dropoff_lng];
+  if(routeLine) map.removeLayer(routeLine);
+  routeLine = L.polyline([[selfLoc.lat, selfLoc.lng], target], { color:'#FFB020', weight:3, opacity:.85, dashArray:'6 6' }).addTo(map);
+}
+
+function subscribeToActiveRide(){
+  activeRideChannel = supa.channel('active-ride-' + activeRide.id)
+    .on('postgres_changes', { event:'UPDATE', schema:'public', table:'rides', filter:`id=eq.${activeRide.id}` },
+      payload => { activeRide = payload.new; if(['completed','cancelled'].includes(activeRide.status)) endActiveRide(); else refreshDriverLog(); }
+    ).subscribe();
+  eventsChannel = supa.channel('driver-events-' + activeRide.id)
+    .on('postgres_changes', { event:'INSERT', schema:'public', table:'ride_events', filter:`ride_id=eq.${activeRide.id}` },
+      () => refreshDriverLog()).subscribe();
+}
+
+async function refreshDriverLog(){
+  const { data: events } = await supa.from('ride_events').select('*').eq('ride_id', activeRide.id).order('created_at');
+  const { data: rider } = await supa.from('profiles').select('*').eq('id', activeRide.rider_id).single();
+  renderActiveRidePanel(events || [], rider);
+}
+
+function renderActiveRidePanel(events, rider){
+  const nextAction = {
+    accepted: { label:'Mark arrived', next:'arrived', field:'arrived_at' },
+    arrived: { label:'Start trip', next:'in_progress', field:'started_at' },
+    in_progress: { label:'Complete trip', next:'completed', field:'completed_at' }
+  }[activeRide.status];
+
+  document.getElementById('view-jobs').innerHTML = `
+    <div class="pane-header">
+      <h3>Active trip</h3>
+      <div style="margin-top:8px;">${pillHtml(activeRide.status)}</div>
+    </div>
+    <div style="padding:16px;">
+      <div class="card">
+        <div class="card-title">${rider?.full_name || 'Rider'}</div>
+        <div class="card-sub">★ ${rider?.rating ?? '5.0'} · ${rider?.phone || 'No phone on file'}</div>
+      </div>
+      <div class="card">
+        <div class="card-sub">ROUTE</div>
+        <div style="margin-top:4px; font-size:13px;">${activeRide.pickup_address}</div>
+        <div style="margin:4px 0; color:var(--muted-2);">↓</div>
+        <div style="font-size:13px;">${activeRide.dropoff_address}</div>
+      </div>
+      <div class="stat-grid" style="padding:0; margin-bottom:10px;">
+        <div class="stat-card"><div class="stat-num mono">${activeRide.distance_km?.toFixed(1) ?? '--'}</div><div class="stat-label">km</div></div>
+        <div class="stat-card"><div class="stat-num mono">${fmtMoney(activeRide.fare_estimate)}</div><div class="stat-label">Fare</div></div>
+      </div>
+
+      <div class="card-sub" style="margin:14px 0 6px;">DISPATCH LOG</div>
+      <div class="log">
+        ${events.map(e => `<div class="log-row"><span class="log-time">${fmtTime(e.created_at)}</span><span class="log-event">${statusLabel(e.event)}</span></div>`).join('')}
+      </div>
+
+      ${nextAction ? `<button class="btn btn-cyan btn-block" style="margin-top:14px;" id="next-btn">${nextAction.label}</button>` : ''}
+      ${activeRide.status !== 'in_progress' ? `<button class="btn btn-danger btn-block" style="margin-top:8px;" id="cancel-btn">Cancel trip</button>` : ''}
+    </div>
+  `;
+  if(nextAction) document.getElementById('next-btn').onclick = () => advanceRide(nextAction.next, nextAction.field);
+  const cancelBtn = document.getElementById('cancel-btn');
+  if(cancelBtn) cancelBtn.onclick = cancelActiveRide;
+  drawRouteFromSelf();
+}
+
+async function advanceRide(next, field){
+  await supa.from('rides').update({ status: next, [field]: new Date().toISOString() }).eq('id', activeRide.id);
+}
+
+async function cancelActiveRide(){
+  if(!confirm('Cancel this trip?')) return;
+  await supa.from('rides').update({ status:'cancelled', cancelled_at: new Date().toISOString(), cancel_reason:'driver_cancelled' }).eq('id', activeRide.id);
+}
+
+function endActiveRide(){
+  if(activeRideChannel) supa.removeChannel(activeRideChannel);
+  if(eventsChannel) supa.removeChannel(eventsChannel);
+  setTimeout(() => {
+    activeRide = null;
+    if(pickupMarker){ map.removeLayer(pickupMarker); pickupMarker=null; }
+    if(dropoffMarker){ map.removeLayer(dropoffMarker); dropoffMarker=null; }
+    if(routeLine){ map.removeLayer(routeLine); routeLine=null; }
+    if(isOnline) subscribeToOpenRides(); else renderJobsEmpty();
+    loadHistory();
+  }, 3000);
+}
+
+async function loadHistory(){
+  const { data } = await supa.from('rides').select('*').eq('driver_id', user.id)
+    .in('status', ['completed','cancelled']).order('requested_at', { ascending:false }).limit(25);
+  const el = document.getElementById('view-history');
+  if(!data || !data.length){
+    el.innerHTML = `<div class="empty-state"><div class="glyph">🧾</div>No completed trips yet.</div>`;
+    return;
+  }
+  const earned = data.filter(r=>r.status==='completed').reduce((s,r)=>s+Number(r.fare_estimate||0),0);
+  el.innerHTML = `
+    <div class="stat-grid" style="padding:16px 0 0;">
+      <div class="stat-card"><div class="stat-num mono">${fmtMoney(earned)}</div><div class="stat-label">Total earned</div></div>
+      <div class="stat-card"><div class="stat-num mono">${data.filter(r=>r.status==='completed').length}</div><div class="stat-label">Trips done</div></div>
+    </div>
+    ${data.map(r => `
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:start;">
+        <div class="card-title mono" style="font-size:13px;">${fmtMoney(r.fare_estimate)}</div>
+        ${pillHtml(r.status)}
+      </div>
+      <div class="card-sub" style="margin-top:6px;">${r.pickup_address?.split(',')[0] || ''} → ${r.dropoff_address?.split(',')[0] || ''}</div>
+      <div class="card-sub mono">${new Date(r.requested_at).toLocaleDateString()} · ${r.distance_km?.toFixed(1) ?? '--'} km</div>
+    </div>
+  `).join('')}`;
+}
+</script>
+</body>
+</html>

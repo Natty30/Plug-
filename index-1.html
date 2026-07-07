@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dispatch — E-Hailing Platform</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
+
+<div class="auth-wrap">
+  <div class="auth-card">
+    <div class="brand" style="margin-bottom:22px;">
+      <div class="brand-mark">D</div>
+      <div>
+        <div class="brand-name">Dispatch</div>
+        <div class="brand-tag">Live ride network</div>
+      </div>
+    </div>
+
+    <div class="auth-tabs">
+      <div class="auth-tab active" id="tab-login">Log in</div>
+      <div class="auth-tab" id="tab-signup">Sign up</div>
+    </div>
+
+    <div id="signup-role-wrap" style="display:none;">
+      <div class="field">
+        <label>I am a</label>
+        <div class="role-grid">
+          <div class="role-opt active" data-role="rider">Rider</div>
+          <div class="role-opt" data-role="driver">Driver</div>
+        </div>
+      </div>
+      <div class="field">
+        <label>Full name</label>
+        <input type="text" id="full-name" placeholder="Jordan Ellis">
+      </div>
+    </div>
+
+    <div class="field">
+      <label>Email</label>
+      <input type="email" id="email" placeholder="you@example.com">
+    </div>
+    <div class="field">
+      <label>Password</label>
+      <input type="password" id="password" placeholder="••••••••">
+    </div>
+
+    <button class="btn btn-primary btn-block" id="submit-btn">Log in</button>
+    <div class="error-msg" id="error-msg"></div>
+    <div class="hint">Admin accounts are promoted manually — see README.</div>
+  </div>
+</div>
+
+<script src="assets/app.js"></script>
+<script>
+let mode = 'login';
+let selectedRole = 'rider';
+
+document.getElementById('tab-login').onclick = () => setMode('login');
+document.getElementById('tab-signup').onclick = () => setMode('signup');
+
+function setMode(m){
+  mode = m;
+  document.getElementById('tab-login').classList.toggle('active', m === 'login');
+  document.getElementById('tab-signup').classList.toggle('active', m === 'signup');
+  document.getElementById('signup-role-wrap').style.display = m === 'signup' ? 'block' : 'none';
+  document.getElementById('submit-btn').textContent = m === 'login' ? 'Log in' : 'Create account';
+  document.getElementById('error-msg').textContent = '';
+}
+
+document.querySelectorAll('.role-opt').forEach(el => {
+  el.onclick = () => {
+    document.querySelectorAll('.role-opt').forEach(o => o.classList.remove('active'));
+    el.classList.add('active');
+    selectedRole = el.dataset.role;
+  };
+});
+
+document.getElementById('submit-btn').onclick = async () => {
+  const email = document.getElementById('email').value.trim();
+  const password = document.getElementById('password').value;
+  const errEl = document.getElementById('error-msg');
+  errEl.textContent = '';
+  if(!email || !password){ errEl.textContent = 'Enter an email and password.'; return; }
+
+  document.getElementById('submit-btn').disabled = true;
+  try{
+    if(mode === 'signup'){
+      const fullName = document.getElementById('full-name').value.trim() || email.split('@')[0];
+      const { data, error } = await supa.auth.signUp({
+        email, password,
+        options: { data: { role: selectedRole, full_name: fullName } }
+      });
+      if(error) throw error;
+      if(!data.session){
+        errEl.style.color = 'var(--cyan)';
+        errEl.textContent = 'Check your email to confirm your account, then log in.';
+        document.getElementById('submit-btn').disabled = false;
+        return;
+      }
+      await routeByRole();
+    } else {
+      const { error } = await supa.auth.signInWithPassword({ email, password });
+      if(error) throw error;
+      await routeByRole();
+    }
+  }catch(e){
+    errEl.style.color = 'var(--red)';
+    errEl.textContent = e.message || 'Something went wrong.';
+    document.getElementById('submit-btn').disabled = false;
+  }
+};
+
+async function routeByRole(){
+  const { data: { session } } = await supa.auth.getSession();
+  if(!session) return;
+  const { data: profile } = await supa.from('profiles').select('role').eq('id', session.user.id).single();
+  const role = profile?.role || 'rider';
+  window.location.href = role === 'driver' ? 'driver.html' : role === 'admin' ? 'admin.html' : 'rider.html';
+}
+
+// If already logged in, skip straight to the right app.
+(async () => {
+  const { data: { session } } = await supa.auth.getSession();
+  if(session) routeByRole();
+})();
+</script>
+</body>
+</html>

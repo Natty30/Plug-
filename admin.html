@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dispatch — Admin</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="assets/style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  .main{ flex-direction:column; }
+  .admin-top{ display:flex; flex:1; min-height:0; }
+  .admin-map{ flex:1.3; position:relative; }
+  .admin-panel{ flex:1; border-left:1px solid var(--border); background:var(--panel); overflow-y:auto; }
+  .status-filter{ display:flex; gap:6px; padding:12px 16px; flex-wrap:wrap; }
+  .status-filter .chip{
+    font-family:var(--font-mono); font-size:11px; text-transform:uppercase; letter-spacing:.04em;
+    padding:5px 10px; border-radius:100px; border:1px solid var(--border); cursor:pointer; color:var(--muted);
+  }
+  .status-filter .chip.active{ border-color:var(--amber); color:var(--amber); }
+</style>
+</head>
+<body>
+
+<div class="app-shell">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-mark">D</div>
+      <div>
+        <div class="brand-name">Dispatch</div>
+        <div class="brand-tag">Operations console</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="mono" id="user-name" style="color:var(--muted); font-size:13px;"></span>
+      <button class="icon-btn" onclick="signOut()">Sign out</button>
+    </div>
+  </div>
+
+  <div class="stat-grid" id="stats"></div>
+
+  <div class="tabs-row">
+    <div class="tab-btn active" id="tab-fleet">Live fleet</div>
+    <div class="tab-btn" id="tab-rides">Rides</div>
+    <div class="tab-btn" id="tab-users">People</div>
+  </div>
+
+  <div class="main" id="view-fleet">
+    <div class="admin-top">
+      <div class="admin-map"><div id="map"></div></div>
+      <div class="admin-panel" id="fleet-list"></div>
+    </div>
+  </div>
+
+  <div class="main" id="view-rides" style="display:none; flex-direction:column;">
+    <div class="status-filter" id="status-filter"></div>
+    <div class="pane-scroll" style="flex:1; padding:0 16px 16px;" id="rides-table"></div>
+  </div>
+
+  <div class="main" id="view-users" style="display:none; flex-direction:column;">
+    <div class="pane-scroll" style="flex:1; padding:16px;" id="users-table"></div>
+  </div>
+</div>
+
+<script src="assets/app.js"></script>
+<script>
+let map;
+let user, profile;
+let fleetMarkers = {};
+let rideFilter = 'all';
+const STATUSES = ['all','requested','accepted','arrived','in_progress','completed','cancelled'];
+
+init();
+
+async function init(){
+  ({ user, profile } = await requireAuth('admin'));
+  document.getElementById('user-name').textContent = profile.full_name + ' · admin';
+
+  document.getElementById('tab-fleet').onclick = () => switchTab('fleet');
+  document.getElementById('tab-rides').onclick = () => switchTab('rides');
+  document.getElementById('tab-users').onclick = () => switchTab('users');
+
+  map = L.map('map').setView([1.3521, 103.8198], 12);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:19
+  }).addTo(map);
+
+  document.getElementById('status-filter').innerHTML = STATUSES.map(s =>
+    `<div class="chip ${s==='all'?'active':''}" data-s="${s}">${s.replace('_',' ')}</div>`).join('');
+  document.querySelectorAll('.chip').forEach(c => c.onclick = () => {
+    document.querySelectorAll('.chip').forEach(x=>x.classList.remove('active'));
+    c.classList.add('active');
+    rideFilter = c.dataset.s;
+    loadRides();
+  });
+
+  await loadStats();
+  await loadFleet();
+  await loadRides();
+  await loadUsers();
+  subscribeRealtime();
+
+  setInterval(loadStats, 15000);
+}
+
+function switchTab(t){
+  ['fleet','rides','users'].forEach(x => {
+    document.getElementById('tab-'+x).classList.toggle('active', x===t);
+    document.getElementById('view-'+x).style.display = x===t ? 'flex' : 'none';
+  });
+  if(t==='fleet') setTimeout(()=>map.invalidateSize(), 50);
+}
+
+async function loadStats(){
+  const [{ count: totalRides }, { count: activeRides }, { count: onlineDrivers },
+         { count: totalDrivers }, { count: totalRiders }] = await Promise.all([
+    supa.from('rides').select('*', { count:'exact', head:true }),
+    supa.from('rides').select('*', { count:'exact', head:true }).in('status', ['requested','accepted','arrived','in_progress']),
+    supa.from('profiles').select('*', { count:'exact', head:true }).eq('role','driver').eq('is_online', true),
+    supa.from('profiles').select('*', { count:'exact', head:true }).eq('role','driver'),
+    supa.from('profiles').select('*', { count:'exact', head:true }).eq('role','rider'),
+  ]);
+  document.getElementById('stats').innerHTML = `
+    <div class="stat-card"><div class="stat-num mono">${activeRides ?? 0}</div><div class="stat-label">Active rides</div></div>
+    <div class="stat-card"><div class="stat-num mono">${onlineDrivers ?? 0}</div><div class="stat-label">Drivers online</div></div>
+    <div class="stat-card"><div class="stat-num mono">${totalRides ?? 0}</div><div class="stat-label">Rides all-time</div></div>
+    <div class="stat-card"><div class="stat-num mono">${totalDrivers ?? 0}</div><div class="stat-label">Total drivers</div></div>
+    <div class="stat-card"><div class="stat-num mono">${totalRiders ?? 0}</div><div class="stat-label">Total riders</div></div>
+  `;
+}
+
+async function loadFleet(){
+  const { data: locs } = await supa.from('driver_locations').select('*, profiles!inner(full_name, is_online, vehicle_make, vehicle_model)').eq('profiles.is_online', true);
+  Object.values(fleetMarkers).forEach(m => map.removeLayer(m));
+  fleetMarkers = {};
+  (locs || []).forEach(placeFleetMarker);
+  renderFleetList(locs || []);
+  if(locs && locs.length) map.fitBounds(locs.map(l => [l.lat, l.lng]), { padding:[60,60], maxZoom:14 });
+}
+
+function placeFleetMarker(loc){
+  const icon = L.divIcon({className:'', html:'<div style="width:22px;height:22px;border-radius:6px;background:#171B24;border:2px solid #FFB020;display:flex;align-items:center;justify-content:center;font-size:12px;">🚕</div>', iconSize:[22,22]});
+  const m = L.marker([loc.lat, loc.lng], { icon }).addTo(map)
+    .bindPopup(`<b>${loc.profiles?.full_name || 'Driver'}</b><br>${loc.profiles?.vehicle_make||''} ${loc.profiles?.vehicle_model||''}`);
+  fleetMarkers[loc.driver_id] = m;
+}
+
+function renderFleetList(locs){
+  document.getElementById('fleet-list').innerHTML = `
+    <div class="pane-header"><h3>Online now</h3></div>
+    <div style="padding:16px;">
+      ${locs.length ? locs.map(l => `
+        <div class="card">
+          <div class="card-title">${l.profiles?.full_name || 'Driver'}</div>
+          <div class="card-sub">${l.profiles?.vehicle_make||''} ${l.profiles?.vehicle_model||''}</div>
+          <div class="card-sub mono">updated ${fmtTime(l.updated_at)}</div>
+        </div>`).join('') : `<div class="empty-state"><div class="glyph">📡</div>No drivers online right now.</div>`}
+    </div>`;
+}
+
+async function loadRides(){
+  let q = supa.from('rides').select('*, rider:rider_id(full_name), driver:driver_id(full_name)').order('requested_at', { ascending:false }).limit(100);
+  if(rideFilter !== 'all') q = q.eq('status', rideFilter);
+  const { data } = await q;
+  const el = document.getElementById('rides-table');
+  if(!data || !data.length){ el.innerHTML = `<div class="empty-state"><div class="glyph">🗂️</div>No rides match this filter.</div>`; return; }
+  el.innerHTML = `
+    <table>
+      <thead><tr><th>Time</th><th>Rider</th><th>Driver</th><th>Route</th><th>Fare</th><th>Status</th></tr></thead>
+      <tbody>
+        ${data.map(r => `
+          <tr>
+            <td class="mono">${new Date(r.requested_at).toLocaleString()}</td>
+            <td>${r.rider?.full_name || '—'}</td>
+            <td>${r.driver?.full_name || '—'}</td>
+            <td>${(r.pickup_address||'').split(',')[0]} → ${(r.dropoff_address||'').split(',')[0]}</td>
+            <td class="mono">${fmtMoney(r.fare_estimate)}</td>
+            <td>${pillHtml(r.status)}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+async function loadUsers(){
+  const { data } = await supa.from('profiles').select('*').order('created_at', { ascending:false }).limit(200);
+  const el = document.getElementById('users-table');
+  if(!data || !data.length){ el.innerHTML = `<div class="empty-state">No users yet.</div>`; return; }
+  el.innerHTML = `
+    <table>
+      <thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Vehicle</th><th>Rating</th><th>Joined</th></tr></thead>
+      <tbody>
+        ${data.map(u => `
+          <tr>
+            <td>${u.full_name || '—'}</td>
+            <td class="mono">${u.role}</td>
+            <td>${u.role === 'driver' ? pillHtml(u.is_online ? 'online' : 'offline') : '—'}</td>
+            <td>${u.vehicle_make ? `${u.vehicle_make} ${u.vehicle_model} · ${u.vehicle_plate||''}` : '—'}</td>
+            <td class="mono">★ ${u.rating}</td>
+            <td class="mono">${new Date(u.created_at).toLocaleDateString()}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+function subscribeRealtime(){
+  supa.channel('admin-rides').on('postgres_changes', { event:'*', schema:'public', table:'rides' }, () => { loadRides(); loadStats(); }).subscribe();
+  supa.channel('admin-locs').on('postgres_changes', { event:'*', schema:'public', table:'driver_locations' }, () => loadFleet()).subscribe();
+  supa.channel('admin-profiles').on('postgres_changes', { event:'*', schema:'public', table:'profiles' }, () => { loadUsers(); loadStats(); }).subscribe();
+}
+</script>
+</body>
+</html>
